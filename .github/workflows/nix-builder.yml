@@ -221,10 +221,10 @@ jobs:
           done
 
       - name: "Checkout repository"
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: "Checkout pinned builder helpers"
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: dweee/Nix_Remote-Builders-Distributed
           # github.job_workflow_sha is an OIDC claim, not a GitHub context field.
@@ -344,7 +344,7 @@ jobs:
 
       - name: "Setup Magic Nix Cache"
         if: ${{ inputs.magic_nix_cache != 'false' }}
-        uses: DeterminateSystems/magic-nix-cache-action@v14
+        uses: DeterminateSystems/magic-nix-cache-action@908b263ff629f4cc17666315b7fd3ec127c6244d # v14
         with:
           use-flakehub: false
 
@@ -502,7 +502,7 @@ jobs:
 
       - name: "Connect Tailscale with SSH"
         if: ${{ !(runner.os == 'macOS' && inputs.experimental_darwin_userspace) }}
-        uses: tailscale/github-action@v4
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
