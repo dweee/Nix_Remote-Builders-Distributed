@@ -1,4 +1,4 @@
-"""Exercise actual dispatch arguments without starting or contacting a builder."""
+"""Exercise the actual dispatch request and run binding without contacting GitHub or a builder."""
 import json
 import os
 from pathlib import Path
@@ -11,35 +11,71 @@ ROOT = Path(__file__).resolve().parents[2]
 NU = shutil.which('nu')
 
 
+FAKE_GH = '''#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+root=Path(os.environ['FIXTURE']);args=sys.argv[1:]
+with (root/'commands').open('a') as output:output.write(json.dumps(args)+'\\n')
+if args[:1]==['auth']:sys.exit(int(os.environ.get('AUTH_EXIT','0')))
+if args[:1]==['api'] and '--input' in args:
+ (root/'dispatch-args').write_text(json.dumps(args));(root/'dispatch-body').write_text(sys.stdin.read())
+ if os.environ.get('DISPATCH_FAILS'):sys.exit(1)
+ sys.stdout.write(os.environ.get('DISPATCH_RESPONSE',''))
+elif args[:2]==['api','repos/fixture/builders']:print('main')
+elif args[:2]==['run','list']:print(os.environ.get('RUN_LIST','[]'))
+elif args[:2]==['run','view']:
+ session=json.loads((root/'dispatch-body').read_text())['inputs']['session_id'] if (root/'dispatch-body').exists() else 'bnone00'
+ print(json.dumps({'databaseId':int(args[2]),'status':'completed','conclusion':'failure',
+  'displayTitle':os.environ.get('VIEW_TITLE','nix-remote [%s]'%session)}))
+else:sys.exit('unexpected fake gh call: '+str(args))
+'''
+CAPTURE_BASH = '#!/bin/sh\nprintf "%s\\0" "$@" > "$FIXTURE/reaper-args"\nexit 0\n'
+
+
+def fixture(root, config_text, **variables):
+    commands = root/'bin'
+    commands.mkdir()
+    (commands/'gh').write_text(FAKE_GH)
+    (commands/'bash').write_text(CAPTURE_BASH)
+    for name in ['ssh', 'tailscale']:
+        (commands/name).write_text('#!/bin/sh\nexit "${%s_EXIT:-0}"\n' % name.upper())
+    for command in commands.iterdir():
+        command.chmod(0o755)
+    system = root/'system.toml'
+    system.write_text(config_text)
+    return {**os.environ, 'PATH': str(commands)+os.pathsep+os.environ['PATH'], 'HOME': str(root),
+            'XDG_CONFIG_HOME': str(root/'config'), 'XDG_STATE_HOME': str(root/'state'),
+            'NIX_REMOTE_SYSTEM_CONFIG': str(system), 'FIXTURE': str(root), **variables}
+
+
+def nu(env, script, timeout=30):
+    return subprocess.run([NU, '--no-config-file', '-c', 'source '+json.dumps(str(ROOT/'src/nix-remote.nu'))+'; '+script],
+                          env=env, capture_output=True, text=True, timeout=timeout)
+
+
+START = ('let s = resolve-settings null null null null; '
+         'start-session "gha" $s {x86: 0, arm: 0, darwin: 1} "private-target" '
+         '{startup: 1200, idle: 900, linger: 0} 0')
+
+
 @unittest.skipUnless(NU, 'Nushell required')
 class SessionPublication(unittest.TestCase):
     def test_userspace_opt_in_is_boolean_and_only_forwarded_when_enabled(self):
         for configured, forwarded in [('', False), ('false', False), ('true', True),
                                        ('"true"', None), ('1', None)]:
             with self.subTest(configured=configured), tempfile.TemporaryDirectory() as temporary:
-                root=Path(temporary);commands=root/'bin';commands.mkdir()
-                system=root/'system.toml'
-                system.write_text('repo = "fixture/builders"\nwait_for_log = true\n'+
-                    (f'experimental_darwin_userspace = {configured}\n' if configured else ''))
-                (commands/'gh').write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CAPTURE"\nexit 1\n')
-                for name in ['bash','ssh']:(commands/name).write_text('#!/bin/sh\nexit 0\n')
-                for command in commands.iterdir():command.chmod(0o755)
-                capture=root/'dispatch'
-                env={**os.environ,'PATH':str(commands)+os.pathsep+os.environ['PATH'],
-                     'HOME':temporary,'XDG_CONFIG_HOME':str(root/'config'),
-                     'XDG_STATE_HOME':str(root/'state'),'NIX_REMOTE_SYSTEM_CONFIG':str(system),
-                     'CAPTURE':str(capture)}
-                script=('source '+json.dumps(str(ROOT/'src/nix-remote.nu'))+'; '
-                        'let s = resolve-settings null null null null; '
-                        'start-session "gha" $s {x86: 0, arm: 0, darwin: 1} "public-fixture" '
-                        '{startup: 1200, idle: 900, linger: 0} 0')
-                result=subprocess.run([NU,'--no-config-file','-c',script],env=env,capture_output=True,text=True,timeout=15)
-                self.assertNotEqual(result.returncode,0)
+                root = Path(temporary)
+                env = fixture(root, 'repo = "fixture/builders"\nwait_for_log = true\n'
+                              + (f'experimental_darwin_userspace = {configured}\n' if configured else ''),
+                              DISPATCH_FAILS='1')
+                result = nu(env, START)
+                self.assertNotEqual(result.returncode, 0)
                 if forwarded is None:
-                    self.assertFalse(capture.exists())
-                    self.assertIn('must be a boolean',result.stderr)
+                    self.assertFalse((root/'dispatch-body').exists())
+                    self.assertIn('must be a boolean', result.stderr)
                 else:
-                    self.assertEqual('experimental_darwin_userspace=true' in capture.read_text().splitlines(),forwarded)
+                    inputs = json.loads((root/'dispatch-body').read_text())['inputs']
+                    self.assertEqual(inputs.get('experimental_darwin_userspace') == 'true', forwarded)
 
     def test_completion_budget_defaults_and_invalid_values(self):
         for value,expected in [('',600),('3600',3600),('"3600"',None),('0',None),('7201',None)]:
@@ -60,46 +96,104 @@ class SessionPublication(unittest.TestCase):
                                       ('invalid', '', 'rejected')]:
             with self.subTest(system=system, user=user), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                config = root/'config/nix-remote'
-                config.mkdir(parents=True)
-                system_config = root/'system.toml'
-                system_config.write_text('repo = "fixture/builders"\nwait_for_log = true\n' +
-                                         (f'push_paths = "{system}"\nworkflow_ref = "reviewed-provider-v1"\n' if system else ''))
-                (config/'config.toml').write_text(f'push_paths = "{user}"\n' if user else '')
-                commands = root/'bin'
-                commands.mkdir()
-                # Fail dispatch deliberately. Reaping and completion signaling
-                # are stubbed so neither GitHub nor SSH is contacted on failure.
-                (commands/'gh').write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CAPTURE"\nexit 1\n')
-                for name in ['bash', 'ssh']:
-                    (commands/name).write_text('#!/bin/sh\nexit 0\n')
-                for command in commands.iterdir():
-                    command.chmod(0o755)
-                capture = root/'dispatch'
-                env = {'PATH': str(commands)+os.pathsep+os.environ['PATH'], 'HOME': temporary,
-                       'XDG_CONFIG_HOME': str(root/'config'), 'XDG_STATE_HOME': str(root/'state'),
-                       'NIX_REMOTE_SYSTEM_CONFIG': str(system_config), 'CAPTURE': str(capture)}
-                script = ('source '+json.dumps(str(ROOT/'src/nix-remote.nu'))+'; '
-                          'let s = resolve-settings null null null null; '
-                          'start-session "gha" $s {x86: 0, arm: 0, darwin: 1} "private-target" '
-                          '{startup: 1200, idle: 900, linger: 0} 0')
-                result = subprocess.run([NU, '--no-config-file', '-c', script], env=env,
-                                        capture_output=True, text=True, timeout=15)
+                (root/'config/nix-remote').mkdir(parents=True)
+                (root/'config/nix-remote/config.toml').write_text(f'push_paths = "{user}"\n' if user else '')
+                env = fixture(root, 'repo = "fixture/builders"\nwait_for_log = true\n' +
+                              (f'push_paths = "{system}"\nworkflow_ref = "reviewed-provider-v1"\n' if system else ''),
+                              DISPATCH_FAILS='1')
+                result = nu(env, START)
                 self.assertNotEqual(result.returncode, 0)
                 if selected == 'rejected':
-                    self.assertFalse(capture.exists())
+                    self.assertFalse((root/'dispatch-body').exists())
                     self.assertIn("push_paths must be 'built' or 'all'", result.stderr)
                     continue
-                arguments = capture.read_text().splitlines()
-                self.assertEqual(arguments[:3], ['workflow', 'run', 'nix-builder.yml'])
-                self.assertIn('target=', arguments)
-                self.assertNotIn('private-target', arguments)
-                if system:
-                    self.assertEqual(arguments[arguments.index('--ref')+1], 'reviewed-provider-v1')
-                else:
-                    self.assertNotIn('--ref', arguments)
-                modes = [arg for arg in arguments if arg.startswith('push_paths=')]
-                self.assertEqual(modes, [] if selected is None else ['push_paths='+selected])
+                request = json.loads((root/'dispatch-body').read_text())
+                arguments = json.loads((root/'dispatch-args').read_text())
+                self.assertIn('repos/fixture/builders/actions/workflows/nix-builder.yml/dispatches', arguments)
+                self.assertIn('X-GitHub-Api-Version: 2026-03-10', arguments)
+                self.assertEqual(request['inputs']['target'], '')
+                self.assertNotIn('private-target', json.dumps(request))
+                self.assertEqual(request['ref'], 'reviewed-provider-v1' if system else 'main')
+                self.assertEqual(request['inputs'].get('push_paths'), selected)
+                self.assertEqual(set(map(type, request['inputs'].values())), {str})
+
+    def test_dispatch_response_run_id_binds_failure_report_and_reaper(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = fixture(root, 'repo = "fixture/builders"\nwait_for_log = true\n',
+                          DISPATCH_RESPONSE='{"workflow_run_id": 321, "run_url": "u", "html_url": "h"}')
+            result = nu(env, START)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout.count('  Dispatched run: 321\n'), 1, result.stdout)
+            self.assertIn('View logs: https://github.com/fixture/builders/actions/runs/321', result.stderr)
+            reaper = (root/'reaper-args').read_text().split('\0')[:-1]
+            self.assertEqual(reaper[-1], '321')
+            self.assertEqual(reaper[-7], 'fixture/builders')
+            commands = [json.loads(line) for line in (root/'commands').read_text().splitlines()]
+            self.assertFalse([c for c in commands if c[:2] in (['run', 'cancel'], ['run', 'delete'])])
+            # Nothing but the dispatched run ID is looked up for state decisions.
+            views = [c for c in commands if c[:2] == ['run', 'view']]
+            self.assertTrue(views and all(c[2] == '321' for c in views), views)
+
+    def test_a_run_id_with_another_sessions_title_is_not_selected(self):
+        for title, expected in [('nix-remote [bnone00]', 321), ('nix-remote [bother1]', None)]:
+            with self.subTest(title=title), tempfile.TemporaryDirectory() as temporary:
+                env = fixture(Path(temporary), 'repo = "fixture/builders"\n', VIEW_TITLE=title)
+                result = nu(env, 'session-run "fixture/builders" "bnone00" 321 | to json')
+                self.assertEqual((json.loads(result.stdout) or {}).get('databaseId'), expected, result.stderr)
+
+    def test_session_token_resolves_only_a_unique_run(self):
+        for listing, expected in [([{'databaseId': 5, 'status': 'completed', 'conclusion': 'failure',
+                                     'displayTitle': 'nix-remote [bsame01]'}], 5),
+                                  ([{'databaseId': 5, 'status': 'completed', 'conclusion': 'failure',
+                                     'displayTitle': 'nix-remote [bsame01]'},
+                                    {'databaseId': 6, 'status': 'in_progress', 'conclusion': None,
+                                     'displayTitle': 'nix-remote [bsame01]'}], None),
+                                  ([{'databaseId': 7, 'status': 'completed', 'conclusion': 'success',
+                                     'displayTitle': 'nix-remote [bother1]'}], None), ([], None)]:
+            with self.subTest(runs=len(listing)), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = fixture(root, 'repo = "fixture/builders"\n', RUN_LIST=json.dumps(listing))
+                result = nu(env, 'session-run "fixture/builders" "bsame01" | to json')
+                self.assertEqual((json.loads(result.stdout) or {}).get('databaseId'), expected, result.stderr)
+
+    def test_dispatch_response_must_carry_a_positive_integer_run_id(self):
+        settings = '{repo: "fixture/builders", workflow_ref: "ref"}'
+        for response, ok, run_id in [('{"workflow_run_id": 99}', True, 99), ('', True, None),
+                                     ('{"workflow_run_id": "99"}', True, None), ('{"workflow_run_id": 0}', True, None),
+                                     ('{"workflow_run_id": -5}', True, None), ('not json', True, None),
+                                     ('{"workflow_run_id": 99.5}', True, None)]:
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as temporary:
+                env = fixture(Path(temporary), '', DISPATCH_RESPONSE=response)
+                result = nu(env, f'dispatch-workflow {settings} {{session_id: "bone001"}} | to json')
+                self.assertEqual(json.loads(result.stdout), {'ok': ok, 'run_id': run_id, 'error': ''}, result.stderr)
+        with tempfile.TemporaryDirectory() as temporary:
+            env = fixture(Path(temporary), '', DISPATCH_FAILS='1')
+            result = nu(env, f'dispatch-workflow {settings} {{session_id: "bone001"}} | get ok | to json')
+            self.assertEqual(json.loads(result.stdout), False)
+
+    def test_failed_prerequisites_exit_with_the_pre_dispatch_status_and_never_dispatch(self):
+        checks = {'gh': ('{ gh auth status }', {'AUTH_EXIT': '1'}),
+                  'tailscale': ('{ tailscale status }', {'TAILSCALE_EXIT': '1'})}
+        for name, (check, variables) in checks.items():
+            with self.subTest(check=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = fixture(root, 'repo = "fixture/builders"\n', **variables)
+                result = nu(env, f'check-cmd {check} "Error: prerequisite {name} failed."')
+                self.assertEqual(result.returncode, 69, result.stderr)
+                self.assertEqual(result.stderr.splitlines(), [f'Error: prerequisite {name} failed.',
+                                 'Pre-dispatch failure: no workflow was dispatched.'])
+                self.assertFalse((root/'dispatch-body').exists())
+        with tempfile.TemporaryDirectory() as temporary:
+            env = fixture(Path(temporary), 'repo = "fixture/builders"\n')
+            self.assertEqual(nu(env, 'check-cmd { gh auth status } "unused"').returncode, 0)
+
+    def test_every_prerequisite_check_precedes_dispatch_in_each_entry_point(self):
+        source = (ROOT/'src/nix-remote.nu').read_text()
+        for command in ['def "main exec"', 'def "main up"', 'def main [']:
+            body = source.split(command, 1)[1].split('\ndef ', 1)[0]
+            self.assertLess(body.index('check-cmd { gh auth status }'), body.index('start-session'), command)
+            self.assertLess(body.index('check-cmd { tailscale status }'), body.index('start-session'), command)
 
 
 if __name__ == '__main__':
