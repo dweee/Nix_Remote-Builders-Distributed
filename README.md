@@ -519,11 +519,14 @@ whose response names the run it created. It prints that run as
 `  Dispatched run: <run id>` right after the dispatch, keeps it with the session,
 and uses only that run ID to cancel, record and delete. Two dispatches that share
 a title, or a title that is not this session's, can therefore never select each
-other's run. If the response carries no run ID, the session ID must match exactly
-one run; an ambiguous or missing match cancels and deletes nothing and fails the
-reaper. A failed `gh auth status` or `tailscale status` check exits with status
-69 and prints `Pre-dispatch failure: no workflow was dispatched.`, so a
-supervisor can tell it from a failure after a dispatch.
+other's run. No listing, title or session token ever selects a run. If the
+dispatch request fails or its response carries no run ID, a workflow may still
+have been dispatched, so the client acts on no run, exits with status 70 and
+prints `Dispatch outcome unknown: a workflow may have been dispatched; no run
+was acted on.`; a supervisor must keep its own fence. A failed `gh auth status`
+or `tailscale status` check exits with status 69 and prints `Pre-dispatch
+failure: no workflow was dispatched.`, so a supervisor can tell it from a failure
+after a dispatch.
 
 A systemd service or CI job kills that detached process when it exits, so the
 run would never be deleted. Set `wait_for_log = true` in `config.toml` (or

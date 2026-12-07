@@ -4,6 +4,13 @@
 const PREDISPATCH_EXIT = 69
 const PREDISPATCH_MARKER = "Pre-dispatch failure: no workflow was dispatched."
 
+# Exit status when a workflow may have been dispatched but this client holds no
+# run ID for it (the request failed or timed out, or the response carried none).
+# A supervisor must keep its fence: nothing here selects, cancels or deletes a
+# run it cannot name exactly. Always printed with DISPATCH_UNKNOWN_MARKER.
+const DISPATCH_UNKNOWN_EXIT = 70
+const DISPATCH_UNKNOWN_MARKER = "Dispatch outcome unknown: a workflow may have been dispatched; no run was acted on."
+
 # Helper to assert external command prerequisites
 def check-cmd [cmd: closure, msg: string] {
     let res = try {
@@ -499,68 +506,37 @@ def logs-dir []: nothing -> string {
     ) | path join "nix-remote" "logs"
 }
 
-# The workflow run of a session, or null. A run ID learned from the dispatch
-# response is looked up directly and must carry the session's title. Without
-# one, the session token has to select exactly one run: a shared or ambiguous
-# title never selects a run (so nothing is cancelled, deleted or reported).
-def session-run [repo: string, session_id: string, run_id: any = null]: nothing -> any {
+# The workflow run a dispatch created, or null. The run is looked up directly by
+# the ID the dispatch response returned and must carry the session's title. No
+# listing, title or token ever selects a run: without an ID there is no run.
+def session-run [repo: string, session_id: string, run_id: int]: nothing -> any {
     let tag = $"[($session_id)]"
-    if $run_id != null {
-        let viewed = (
-            gh run view ($run_id | into string) --repo $repo --json databaseId,status,conclusion,displayTitle
-            | complete
-        )
-        if $viewed.exit_code != 0 {
-            return null
-        }
-        let run = try { $viewed.stdout | from json } catch { return null }
-        if ($run.databaseId? | default 0) != $run_id or not (($run.displayTitle? | default "") | str contains $tag) {
-            return null
-        }
-        return $run
-    }
-    let runs = (
-        gh run list --repo $repo --limit 100 --json databaseId,status,conclusion,displayTitle
+    let viewed = (
+        gh run view ($run_id | into string) --repo $repo --json databaseId,status,conclusion,displayTitle
         | complete
     )
-    if $runs.exit_code != 0 {
+    if $viewed.exit_code != 0 {
         return null
     }
-    let found = try {
-        $runs.stdout | from json
-    } catch {
-        []
+    let run = try { $viewed.stdout | from json } catch { return null }
+    if ($run.databaseId? | default 0) != $run_id or not (($run.displayTitle? | default "") | str contains $tag) {
+        return null
     }
-    | where ($it.displayTitle? | default "" | str contains $tag)
-    if ($found | length) == 1 { $found | first } else { null }
+    $run
 }
 
 # Once a session's workflow run completes, save its log under logs-dir and,
 # with delete_runs, delete the run so it does not stay visible in the runner
 # repository. Runs from a detached process.
-# `run_id` is the run created by this session's dispatch (null when the
-# provider did not return one). Cancelling and deleting use only that run; with
-# no ID the session token must select exactly one run, otherwise nothing is
-# touched and the reaper fails.
+# `run_id` is the run created by this session's dispatch. Cancelling, saving and
+# deleting use only that run. Without one nothing is touched and the reaper
+# fails; no listing or title ever stands in for the ID.
 def reap-run [settings: record, session_id: string, run_id: any = null] {
     let script = '
         umask 077
         repo="$1" session="$2" dir="$3" delete="$4" completion="$5" required="$6" run="${7:-}"
-        if [ -n "$run" ] && ! printf "%s" "$run" | grep -Eq "^[1-9][0-9]*$"; then exit 1; fi
-        resolve_run() {
-            # A known run ID is the only identity ever used. Without one the
-            # session token must select exactly one listed run. More than one
-            # match is ambiguous: refuse before cancelling or deleting anything.
-            if [ -n "$run" ]; then return 0; fi
-            found=$(gh run list --repo "$repo" --limit 100 --json databaseId,displayTitle \
-                --jq "[.[] | select(.displayTitle | contains(\"[$session]\")) | .databaseId | tostring] | join(\" \")" \
-                2>/dev/null) || return 1
-            case "$found" in
-                "") return 1 ;;
-                *" "*) exit 1 ;;
-                *) run="$found" ;;
-            esac
-        }
+        # The dispatched run ID is the only identity ever used.
+        if ! printf "%s" "$run" | grep -Eq "^[1-9][0-9]*$"; then exit 1; fi
         run_status() {
             gh run view "$run" --repo "$repo" --json databaseId,status,displayTitle \
                 --jq "select(.databaseId == $run and (.displayTitle | contains(\"[$session]\"))) | .status" 2>/dev/null
@@ -627,16 +603,14 @@ def reap-run [settings: record, session_id: string, run_id: any = null] {
             # cancelling it; private cold closures can take more than 10 min.
             if [ $((n * 15)) -ge "$completion" ] && [ "$cancelled" = false ]; then
                 cancelled=true
-                if resolve_run; then
-                    state=$(run_status)
-                    if [ -n "$state" ] && [ "$state" != completed ]; then
-                        record_cancel "$run" || true
-                        gh run cancel "$run" --repo "$repo" >/dev/null 2>&1
-                    fi
+                state=$(run_status)
+                if [ -n "$state" ] && [ "$state" != completed ]; then
+                    record_cancel "$run" || true
+                    gh run cancel "$run" --repo "$repo" >/dev/null 2>&1
                 fi
             fi
             id=""
-            if resolve_run && [ "$(run_status)" = completed ]; then id="$run"; fi
+            if [ "$(run_status)" = completed ]; then id="$run"; fi
             if [ -n "$id" ]; then
                 mkdir -p "$dir" && chmod 700 "$dir"
                 # Save authenticated API identity/conclusion before deletion.
@@ -798,7 +772,7 @@ def builder-jobs [repo: string, runs: list<record>]: nothing -> list<record> {
 # Where this session's builder jobs are on GitHub, and what else is active in
 # the runner repository (stale sessions hold runner slots). Null when GitHub
 # cannot be queried.
-def queue-status [repo: string, session_id: string, run_id: any = null]: nothing -> any {
+def queue-status [repo: string, session_id: string, run_id: int]: nothing -> any {
     let listed = (
         gh run list --repo $repo --limit 30 --json databaseId,status,displayTitle
         | complete
@@ -811,10 +785,7 @@ def queue-status [repo: string, session_id: string, run_id: any = null]: nothing
     } catch {
         return null
     }
-    let tag = $"[($session_id)]"
-    let is_mine = {|r|
-        if $run_id != null { $r.databaseId == $run_id } else { $r.displayTitle | str contains $tag }
-    }
+    let is_mine = {|r| $r.databaseId == $run_id }
     let mine = $runs | where {|r| do $is_mine $r }
     let others = $runs | where {|r| ($r.status in [queued in_progress waiting pending requested]) and not (do $is_mine $r) }
     let my_jobs = builder-jobs $repo $mine
@@ -843,7 +814,8 @@ def queue-line [repo: string, status: record]: nothing -> string {
 # Dispatch the provider workflow through the REST API and return the run it
 # created. API version 2026-03-10 answers with the new run's ID, which is the
 # only identity later cancellation, deletion and log capture may act on.
-# `run_id` is null when the response carried no valid ID (older API behaviour).
+# `run_id` is null when the response carried no valid ID; the caller then treats
+# the launch as "may have been dispatched, run unknown" and never looks one up.
 def dispatch-workflow [settings: record, inputs: record]: nothing -> record {
     let ref = if $settings.workflow_ref != null {
         $settings.workflow_ref
@@ -868,19 +840,6 @@ def dispatch-workflow [settings: record, inputs: record]: nothing -> record {
         if ($id | describe) == "int" and $id > 0 { $id } else { null }
     } catch { null }
     {ok: true, run_id: $run_id, error: ""}
-}
-
-# Resolve a dispatched session's run by its token when the API returned no ID.
-# Null unless exactly one listed run carries the token.
-def resolve-dispatched-run [repo: string, session_id: string]: nothing -> any {
-    for _attempt in 1..6 {
-        let found = session-run $repo $session_id
-        if $found != null {
-            return $found.databaseId
-        }
-        try { sleep 5sec }
-    }
-    null
 }
 
 # Dispatch the builders and wait until all are reachable over Tailscale SSH.
@@ -908,11 +867,16 @@ def start-session [
     # Host keys learned while probing, pinned into the builder spec so the
     # nix-daemon (often root, with its own known_hosts) trusts the runners.
     let known_hosts_dir = (mktemp --directory --tmpdir nix-remote.XXXXXX)
-    # `run_id` is the run this launch dispatched (null before dispatch or when
-    # the provider returned none); cleanup acts on that run only.
+    # `run_id` is the run this launch dispatched; cleanup acts on that run only.
+    # Without one a workflow may still have been dispatched, so nothing is
+    # reaped and the exit status says so (see DISPATCH_UNKNOWN_EXIT).
     let fail = {|run_id: any|
         try { rm --recursive --force $known_hosts_dir }
         signal-done $nodes
+        if $run_id == null {
+            print --stderr $DISPATCH_UNKNOWN_MARKER
+            exit $DISPATCH_UNKNOWN_EXIT
+        }
         reap-run $settings $session_id $run_id
         exit 1
     }
@@ -949,21 +913,17 @@ def start-session [
             print --stderr $"Error dispatching workflow: ($dispatched.error)"
             do $fail null
         }
-        let id = if $dispatched.run_id != null {
-            $dispatched.run_id
-        } else {
-            resolve-dispatched-run $settings.repo $session_id
+        if $dispatched.run_id == null {
+            print --stderr $"Error: GitHub returned no run ID for session ($session_id); the run is unknown."
+            do $fail null
         }
-        if $id == null {
-            print --stderr $"Warning: GitHub returned no run ID for session ($session_id); runs will only be acted on if the session token selects exactly one."
-        } else {
-            # Stable line for supervisors: the exact run this launch created.
-            print $"  Dispatched run: ($id)"
-        }
-        $id
+        # Stable line for supervisors: the exact run this launch created.
+        print $"  Dispatched run: ($dispatched.run_id)"
+        $dispatched.run_id
     } else {
         print --stderr $"Error: Unsupported provider '($provider)'."
-        do $fail null
+        try { rm --recursive --force $known_hosts_dir }
+        exit 1
     }
 
     let target = if $wait_for > 0 and $wait_for < ($nodes | length) {
@@ -1589,16 +1549,7 @@ def "main logs" [
         print (open --raw $saved)
         return
     }
-    let settings = resolve-settings $repo null null null
-    let run = session-run $settings.repo $session
-    if $run == null {
-        print --stderr $"No saved log and no run for session ($session) in ($settings.repo)."
-        exit 1
-    }
-    print --stderr $"Run ($run.databaseId) \(($run.status)\): https://github.com/($settings.repo)/actions/runs/($run.databaseId)"
-    if $run.status == "completed" {
-        ^gh run view $run.databaseId --repo $settings.repo --log
-    } else {
-        ^gh run view $run.databaseId --repo $settings.repo
-    }
+    # No title or token search: only the run ID this session recorded names its run.
+    print --stderr $"No saved log for session ($session); a run is only identified by the run ID its own dispatch returned."
+    exit 1
 }
