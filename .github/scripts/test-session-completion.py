@@ -16,10 +16,7 @@ from pathlib import Path
 root=Path(os.environ['FIXTURE']);args=sys.argv[1:]
 with (root/'commands').open('a') as output:output.write(json.dumps(args)+'\\n')
 title=os.environ.get('RECORD_TITLE','nix-remote [babc123]')
-if args[:2]==['run','list']:
- # Only the unresolved-ID path may list runs.
- print(os.environ.get('LIST_IDS',''))
-elif args[:2]==['run','cancel']:
+if args[:2]==['run','cancel']:
  assert args[2]=='123'
  record=json.loads((root/'logs/babc123.cancel').read_text())
  assert record['run']==123 and record['reason']=='completion-window'
@@ -90,30 +87,24 @@ class SessionCompletion(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary)
             # A second run sharing the title must be invisible to the reaper.
-            result,_=self.reap(root,LIST_IDS='123 124',COMPLETE_AFTER='100')
+            result,_=self.reap(root,COMPLETE_AFTER='100')
             self.assertNotEqual(result.returncode,0)
             calls=self.commands(root)
             self.assertFalse([call for call in calls if call[:2]==['run','list']])
             mutating=[call for call in calls if call[:2]==['run','cancel'] or call[:2]==['api','-X']]
             self.assertTrue(all('123' in ' '.join(call) for call in mutating),mutating)
 
-    def test_unknown_run_id_resolves_only_a_unique_title(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary)
-            result,metadata=self.reap(root,run='',LIST_IDS='123')
-            self.assertNotEqual(result.returncode,0)
-            self.assertEqual(metadata['databaseId'],123)
-            self.assertIn(['run','list'],[call[:2] for call in self.commands(root)])
-
-    def test_ambiguous_or_missing_session_title_touches_nothing(self):
-        for listed in ['123 124','']:
-            with self.subTest(listed=listed),tempfile.TemporaryDirectory() as temporary:
+    def test_no_run_id_means_no_provider_call_at_all(self):
+        # A matching title is never a substitute for the dispatched run ID.
+        for budget in [3600, 600]:
+            with self.subTest(budget=budget), tempfile.TemporaryDirectory() as temporary:
                 root=Path(temporary)
-                result=self.start(root,budget=600,run='',LIST_IDS=listed)
+                result=self.start(root,budget=budget,run='')
                 self.assert_untouched(root,result)
+                self.assertFalse((root/'commands').exists())
 
     def test_invalid_run_id_is_refused_before_any_call(self):
-        for run in ['0','012','12;touch deleted','abc','-1']:
+        for run in ['0','012','12;touch deleted','abc','-1',' 123','123 124']:
             with self.subTest(run=run),tempfile.TemporaryDirectory() as temporary:
                 root=Path(temporary)
                 result=self.start(root,run=run)

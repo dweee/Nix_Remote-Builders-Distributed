@@ -142,20 +142,38 @@ class SessionPublication(unittest.TestCase):
                 result = nu(env, 'session-run "fixture/builders" "bnone00" 321 | to json')
                 self.assertEqual((json.loads(result.stdout) or {}).get('databaseId'), expected, result.stderr)
 
-    def test_session_token_resolves_only_a_unique_run(self):
-        for listing, expected in [([{'databaseId': 5, 'status': 'completed', 'conclusion': 'failure',
-                                     'displayTitle': 'nix-remote [bsame01]'}], 5),
-                                  ([{'databaseId': 5, 'status': 'completed', 'conclusion': 'failure',
-                                     'displayTitle': 'nix-remote [bsame01]'},
-                                    {'databaseId': 6, 'status': 'in_progress', 'conclusion': None,
-                                     'displayTitle': 'nix-remote [bsame01]'}], None),
-                                  ([{'databaseId': 7, 'status': 'completed', 'conclusion': 'success',
-                                     'displayTitle': 'nix-remote [bother1]'}], None), ([], None)]:
-            with self.subTest(runs=len(listing)), tempfile.TemporaryDirectory() as temporary:
+    def test_a_session_token_never_selects_a_run(self):
+        # Exactly one listed run carries the token. It is still not this
+        # launch's run: only an ID the dispatch returned can name one.
+        listing = [{'databaseId': 5, 'status': 'completed', 'conclusion': 'failure',
+                    'displayTitle': 'nix-remote [bsame01]'}]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = fixture(root, 'repo = "fixture/builders"\n', RUN_LIST=json.dumps(listing))
+            result = nu(env, 'session-run "fixture/builders" "bsame01" null | to json')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root/'commands').exists())
+
+    def test_dispatch_without_a_run_id_fails_closed_and_acts_on_no_run(self):
+        listing = json.dumps([{'databaseId': 5, 'status': 'completed', 'conclusion': 'failure',
+                               'displayTitle': 'nix-remote [bnone00]'}])
+        for response, variables in [('', {}), ('{}', {}), ('not json', {}), ('{"workflow_run_id": "99"}', {}),
+                                    ('{"workflow_run_id": 0}', {}), ('', {'DISPATCH_FAILS': '1'})]:
+            with self.subTest(response=response, variables=variables), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                env = fixture(root, 'repo = "fixture/builders"\n', RUN_LIST=json.dumps(listing))
-                result = nu(env, 'session-run "fixture/builders" "bsame01" | to json')
-                self.assertEqual((json.loads(result.stdout) or {}).get('databaseId'), expected, result.stderr)
+                env = fixture(root, 'repo = "fixture/builders"\nwait_for_log = true\n',
+                              DISPATCH_RESPONSE=response, RUN_LIST=listing, **variables)
+                result = nu(env, START)
+                self.assertEqual(result.returncode, 70, result.stderr)
+                self.assertIn('Dispatch outcome unknown: a workflow may have been dispatched; no run was acted on.',
+                              result.stderr.splitlines())
+                self.assertNotIn('Dispatched run', result.stdout)
+                self.assertNotIn('View logs', result.stderr)
+                # No reaper starts and no run is listed, viewed, cancelled or deleted.
+                self.assertFalse((root/'reaper-args').exists())
+                commands = [json.loads(line) for line in (root/'commands').read_text().splitlines()]
+                self.assertFalse([c for c in commands if c[:1] == ['run']], commands)
+                self.assertFalse([c for c in commands if 'DELETE' in c], commands)
 
     def test_dispatch_response_must_carry_a_positive_integer_run_id(self):
         settings = '{repo: "fixture/builders", workflow_ref: "ref"}'
