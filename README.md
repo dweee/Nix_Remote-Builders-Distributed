@@ -514,6 +514,17 @@ when the session starts. When the run completes, a detached process saves its
 log to `~/.local/state/nix-remote/logs/<session id>.log` (mode 700 directory).
 Only then does it delete the run, if `delete_runs` is set.
 
+The client dispatches through the REST API (`X-GitHub-Api-Version: 2026-03-10`),
+whose response names the run it created. It prints that run as
+`  Dispatched run: <run id>` right after the dispatch, keeps it with the session,
+and uses only that run ID to cancel, record and delete. Two dispatches that share
+a title, or a title that is not this session's, can therefore never select each
+other's run. If the response carries no run ID, the session ID must match exactly
+one run; an ambiguous or missing match cancels and deletes nothing and fails the
+reaper. A failed `gh auth status` or `tailscale status` check exits with status
+69 and prints `Pre-dispatch failure: no workflow was dispatched.`, so a
+supervisor can tell it from a failure after a dispatch.
+
 A systemd service or CI job kills that detached process when it exits, so the
 run would never be deleted. Set `wait_for_log = true` in `config.toml` (or
 `NIX_REMOTE_WAIT_FOR_LOG=1`) to wait for the run, save its log and delete it

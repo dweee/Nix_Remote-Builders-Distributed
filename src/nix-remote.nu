@@ -1,3 +1,9 @@
+# Exit status of a failed prerequisite check. It is only used before any
+# workflow is dispatched, together with the PREDISPATCH_MARKER line, so a
+# supervising process can tell "nothing was dispatched" from every other failure.
+const PREDISPATCH_EXIT = 69
+const PREDISPATCH_MARKER = "Pre-dispatch failure: no workflow was dispatched."
+
 # Helper to assert external command prerequisites
 def check-cmd [cmd: closure, msg: string] {
     let res = try {
@@ -5,7 +11,8 @@ def check-cmd [cmd: closure, msg: string] {
     } catch { {exit_code: 1} }
     if $res.exit_code != 0 {
         print --stderr $msg
-        exit 1
+        print --stderr $PREDISPATCH_MARKER
+        exit $PREDISPATCH_EXIT
     }
 }
 
@@ -492,8 +499,26 @@ def logs-dir []: nothing -> string {
     ) | path join "nix-remote" "logs"
 }
 
-# Run ID of a session's workflow run, or null.
-def session-run [repo: string, session_id: string]: nothing -> any {
+# The workflow run of a session, or null. A run ID learned from the dispatch
+# response is looked up directly and must carry the session's title. Without
+# one, the session token has to select exactly one run: a shared or ambiguous
+# title never selects a run (so nothing is cancelled, deleted or reported).
+def session-run [repo: string, session_id: string, run_id: any = null]: nothing -> any {
+    let tag = $"[($session_id)]"
+    if $run_id != null {
+        let viewed = (
+            gh run view ($run_id | into string) --repo $repo --json databaseId,status,conclusion,displayTitle
+            | complete
+        )
+        if $viewed.exit_code != 0 {
+            return null
+        }
+        let run = try { $viewed.stdout | from json } catch { return null }
+        if ($run.databaseId? | default 0) != $run_id or not (($run.displayTitle? | default "") | str contains $tag) {
+            return null
+        }
+        return $run
+    }
     let runs = (
         gh run list --repo $repo --limit 100 --json databaseId,status,conclusion,displayTitle
         | complete
@@ -501,22 +526,45 @@ def session-run [repo: string, session_id: string]: nothing -> any {
     if $runs.exit_code != 0 {
         return null
     }
-    try {
+    let found = try {
         $runs.stdout | from json
     } catch {
         []
     }
-    | where ($it.displayTitle? | default "" | str contains $"[($session_id)]")
-    | get 0?
+    | where ($it.displayTitle? | default "" | str contains $tag)
+    if ($found | length) == 1 { $found | first } else { null }
 }
 
 # Once a session's workflow run completes, save its log under logs-dir and,
 # with delete_runs, delete the run so it does not stay visible in the runner
 # repository. Runs from a detached process.
-def reap-run [settings: record, session_id: string] {
+# `run_id` is the run created by this session's dispatch (null when the
+# provider did not return one). Cancelling and deleting use only that run; with
+# no ID the session token must select exactly one run, otherwise nothing is
+# touched and the reaper fails.
+def reap-run [settings: record, session_id: string, run_id: any = null] {
     let script = '
         umask 077
-        repo="$1" session="$2" dir="$3" delete="$4" completion="$5" required="$6"
+        repo="$1" session="$2" dir="$3" delete="$4" completion="$5" required="$6" run="${7:-}"
+        if [ -n "$run" ] && ! printf "%s" "$run" | grep -Eq "^[1-9][0-9]*$"; then exit 1; fi
+        resolve_run() {
+            # A known run ID is the only identity ever used. Without one the
+            # session token must select exactly one listed run. More than one
+            # match is ambiguous: refuse before cancelling or deleting anything.
+            if [ -n "$run" ]; then return 0; fi
+            found=$(gh run list --repo "$repo" --limit 100 --json databaseId,displayTitle \
+                --jq "[.[] | select(.displayTitle | contains(\"[$session]\")) | .databaseId | tostring] | join(\" \")" \
+                2>/dev/null) || return 1
+            case "$found" in
+                "") return 1 ;;
+                *" "*) exit 1 ;;
+                *) run="$found" ;;
+            esac
+        }
+        run_status() {
+            gh run view "$run" --repo "$repo" --json databaseId,status,displayTitle \
+                --jq "select(.databaseId == $run and (.displayTitle | contains(\"[$session]\"))) | .status" 2>/dev/null
+        }
         record_cancel() {
             mkdir -p "$dir" && chmod 700 "$dir" || return 1
             jq -n --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson run "$1" \
@@ -579,20 +627,28 @@ def reap-run [settings: record, session_id: string] {
             # cancelling it; private cold closures can take more than 10 min.
             if [ $((n * 15)) -ge "$completion" ] && [ "$cancelled" = false ]; then
                 cancelled=true
-                open=$(gh run list --repo "$repo" --limit 50 --json databaseId,status,displayTitle                     --jq ".[] | select(.status != \"completed\") | select(.displayTitle | contains(\"[$session]\")) | .databaseId"                     2>/dev/null | head -n 1)
-                if [ -n "$open" ]; then
-                    record_cancel "$open" || true
-                    gh run cancel "$open" --repo "$repo" >/dev/null 2>&1
+                if resolve_run; then
+                    state=$(run_status)
+                    if [ -n "$state" ] && [ "$state" != completed ]; then
+                        record_cancel "$run" || true
+                        gh run cancel "$run" --repo "$repo" >/dev/null 2>&1
+                    fi
                 fi
             fi
-            id=$(gh run list --repo "$repo" --limit 50 --json databaseId,status,displayTitle \
-                --jq ".[] | select(.status == \"completed\") | select(.displayTitle | contains(\"[$session]\")) | .databaseId" \
-                2>/dev/null | head -n 1)
+            id=""
+            if resolve_run && [ "$(run_status)" = completed ]; then id="$run"; fi
             if [ -n "$id" ]; then
                 mkdir -p "$dir" && chmod 700 "$dir"
                 # Save authenticated API identity/conclusion before deletion.
                 gh run view "$id" --repo "$repo" --json databaseId,headSha,status,conclusion,displayTitle,attempt,createdAt,startedAt,updatedAt \
                     > "$dir/$session.json.tmp" 2>/dev/null || exit 1
+                # Never delete or report a record that is not this exact run.
+                if ! jq -e --argjson id "$id" --arg tag "[$session]" \
+                        ".databaseId == \$id and .status == \"completed\" and (.displayTitle | contains(\$tag))" \
+                        "$dir/$session.json.tmp" >/dev/null 2>&1; then
+                    rm -f "$dir/$session.json.tmp"
+                    exit 1
+                fi
                 mv "$dir/$session.json.tmp" "$dir/$session.json"
                 capture_diagnostics || true
                 rm -f "$dir/$session.jobs.raw" "$dir/$session.jobs.tmp" "$dir/$session.ann.raw" \
@@ -622,7 +678,7 @@ def reap-run [settings: record, session_id: string] {
         # would leave the run undeleted. Wait here instead.
         print $"Waiting for session ($session_id)'s run to finish..."
         let reaped = (
-            ^bash -c $script _ $settings.repo $session_id (logs-dir) $delete $settings.completion_timeout ($settings.require_success | into string)
+            ^bash -c $script _ $settings.repo $session_id (logs-dir) $delete $settings.completion_timeout ($settings.require_success | into string) ($run_id | default "" | into string)
             | complete
         )
         if $reaped.exit_code == 0 {
@@ -641,7 +697,7 @@ def reap-run [settings: record, session_id: string] {
         }
         return
     }
-    ^bash -c 'nohup bash -c "$0" _ "$1" "$2" "$3" "$4" "$5" "$6" >/dev/null 2>&1 &' $script $settings.repo $session_id (logs-dir) $delete $settings.completion_timeout ($settings.require_success | into string)
+    ^bash -c 'nohup bash -c "$0" _ "$1" "$2" "$3" "$4" "$5" "$6" "$7" >/dev/null 2>&1 &' $script $settings.repo $session_id (logs-dir) $delete $settings.completion_timeout ($settings.require_success | into string) ($run_id | default "" | into string)
     if $settings.delete_runs {
         print $"Session log will be saved to (logs-dir)/($session_id).log, then the workflow run deleted."
     } else {
@@ -742,7 +798,7 @@ def builder-jobs [repo: string, runs: list<record>]: nothing -> list<record> {
 # Where this session's builder jobs are on GitHub, and what else is active in
 # the runner repository (stale sessions hold runner slots). Null when GitHub
 # cannot be queried.
-def queue-status [repo: string, session_id: string]: nothing -> any {
+def queue-status [repo: string, session_id: string, run_id: any = null]: nothing -> any {
     let listed = (
         gh run list --repo $repo --limit 30 --json databaseId,status,displayTitle
         | complete
@@ -756,8 +812,11 @@ def queue-status [repo: string, session_id: string]: nothing -> any {
         return null
     }
     let tag = $"[($session_id)]"
-    let mine = $runs | where {|r| $r.displayTitle | str contains $tag }
-    let others = $runs | where {|r| ($r.status in [queued in_progress waiting pending requested]) and not ($r.displayTitle | str contains $tag) }
+    let is_mine = {|r|
+        if $run_id != null { $r.databaseId == $run_id } else { $r.displayTitle | str contains $tag }
+    }
+    let mine = $runs | where {|r| do $is_mine $r }
+    let others = $runs | where {|r| ($r.status in [queued in_progress waiting pending requested]) and not (do $is_mine $r) }
     let my_jobs = builder-jobs $repo $mine
     let other_jobs = builder-jobs $repo ($others | first 5)
     let count = {|jobs: list<record>, states: list<string>|
@@ -779,6 +838,49 @@ def queue-line [repo: string, status: record]: nothing -> string {
         $"($status.other_runs) other active run\(s) with ($status.other_up) builder\(s) running and ($status.other_queued) queued"
     }
     $"  GitHub \(($repo)\): ($status.up) of your builders running, ($status.queued) queued; ($others)"
+}
+
+# Dispatch the provider workflow through the REST API and return the run it
+# created. API version 2026-03-10 answers with the new run's ID, which is the
+# only identity later cancellation, deletion and log capture may act on.
+# `run_id` is null when the response carried no valid ID (older API behaviour).
+def dispatch-workflow [settings: record, inputs: record]: nothing -> record {
+    let ref = if $settings.workflow_ref != null {
+        $settings.workflow_ref
+    } else {
+        let repo_info = (gh api $"repos/($settings.repo)" --jq .default_branch | complete)
+        if $repo_info.exit_code != 0 or ($repo_info.stdout | str trim | is-empty) {
+            return {ok: false, run_id: null, error: $repo_info.stderr}
+        }
+        $repo_info.stdout | str trim
+    }
+    let response = (
+        {ref: $ref, inputs: $inputs}
+        | to json --raw
+        | gh api --method POST -H "X-GitHub-Api-Version: 2026-03-10" --input - $"repos/($settings.repo)/actions/workflows/nix-builder.yml/dispatches"
+        | complete
+    )
+    if $response.exit_code != 0 {
+        return {ok: false, run_id: null, error: $response.stderr}
+    }
+    let run_id = try {
+        let id = ($response.stdout | from json | get workflow_run_id)
+        if ($id | describe) == "int" and $id > 0 { $id } else { null }
+    } catch { null }
+    {ok: true, run_id: $run_id, error: ""}
+}
+
+# Resolve a dispatched session's run by its token when the API returned no ID.
+# Null unless exactly one listed run carries the token.
+def resolve-dispatched-run [repo: string, session_id: string]: nothing -> any {
+    for _attempt in 1..6 {
+        let found = session-run $repo $session_id
+        if $found != null {
+            return $found.databaseId
+        }
+        try { sleep 5sec }
+    }
+    null
 }
 
 # Dispatch the builders and wait until all are reachable over Tailscale SSH.
@@ -806,64 +908,62 @@ def start-session [
     # Host keys learned while probing, pinned into the builder spec so the
     # nix-daemon (often root, with its own known_hosts) trusts the runners.
     let known_hosts_dir = (mktemp --directory --tmpdir nix-remote.XXXXXX)
-    let fail = {||
+    # `run_id` is the run this launch dispatched (null before dispatch or when
+    # the provider returned none); cleanup acts on that run only.
+    let fail = {|run_id: any|
         try { rm --recursive --force $known_hosts_dir }
         signal-done $nodes
-        reap-run $settings $session_id
+        reap-run $settings $session_id $run_id
         exit 1
     }
     let shown_target = if $settings.show_target { $target_desc } else { "" }
 
-    if $provider == "gha" {
+    let run_id = if $provider == "gha" {
         let target_note = if $settings.show_target { "" } else { " [not sent to GitHub]" }
         let env_log = if $settings.environment != null { $"\n  Environment: ($settings.environment)" } else { "" }
         print $"\nDispatching GitHub Actions workflow on ($settings.repo)...($env_log)\n  Tailscale Tags: ($settings.tags)\n  Session: ($session_id)\n  Target: ($target_desc)($target_note)\n  Total builders: ($nodes | length) \(x86: ($counts.x86), arm: ($counts.arm), darwin: ($counts.darwin)\)"
 
-        mut gh_args = [
-            workflow
-            run
-            nix-builder.yml
-            --repo
-            $settings.repo
-            -f
-            $"session_id=($session_id)"
-            -f
-            $"target=($shown_target)"
-            -f
-            $"matrix=($matrix_json)"
-            -f
-            $"tailscale_tags=($settings.tags)"
-            -f
-            $"timeout_startup=($timeouts.startup)"
-            -f
-            $"timeout_idle=($timeouts.idle)"
-            -f
-            $"timeout_linger=($timeouts.linger)"
-        ]
-
+        mut inputs = {
+            session_id: $session_id
+            target: $shown_target
+            matrix: $matrix_json
+            tailscale_tags: $settings.tags
+            timeout_startup: ($timeouts.startup | into string)
+            timeout_idle: ($timeouts.idle | into string)
+            timeout_linger: ($timeouts.linger | into string)
+        }
         if $settings.environment != null {
-            $gh_args ++= [-f $"environment=($settings.environment)"]
+            $inputs = ($inputs | insert environment $settings.environment)
         }
         if $settings.push_paths != null {
-            $gh_args ++= [-f $"push_paths=($settings.push_paths)"]
-        }
-        if $settings.workflow_ref != null {
-            $gh_args ++= [--ref $settings.workflow_ref]
+            $inputs = ($inputs | insert push_paths $settings.push_paths)
         }
         # Omit the new input by default so existing immutable providers and
         # ordinary native sessions remain compatible. The workflow gates Mac.
         if $settings.experimental_darwin_userspace {
-            $gh_args ++= [-f "experimental_darwin_userspace=true"]
+            $inputs = ($inputs | insert experimental_darwin_userspace "true")
         }
 
-        let dispatch_res = gh ...$gh_args | complete
-        if $dispatch_res.exit_code != 0 {
-            print --stderr $"Error dispatching workflow: ($dispatch_res.stderr)"
-            do $fail
+        let dispatched = dispatch-workflow $settings $inputs
+        if not $dispatched.ok {
+            print --stderr $"Error dispatching workflow: ($dispatched.error)"
+            do $fail null
         }
+        let id = if $dispatched.run_id != null {
+            $dispatched.run_id
+        } else {
+            resolve-dispatched-run $settings.repo $session_id
+        }
+        if $id == null {
+            print --stderr $"Warning: GitHub returned no run ID for session ($session_id); runs will only be acted on if the session token selects exactly one."
+        } else {
+            # Stable line for supervisors: the exact run this launch created.
+            print $"  Dispatched run: ($id)"
+        }
+        $id
     } else {
         print --stderr $"Error: Unsupported provider '($provider)'."
-        do $fail
+        do $fail null
     }
 
     let target = if $wait_for > 0 and $wait_for < ($nodes | length) {
@@ -886,7 +986,7 @@ def start-session [
     while ($ready_hosts | length) < $target {
         # GitHub queues jobs when runners are busy (macOS especially). The
         # startup timeout only counts once a builder job is actually running.
-        let status = if $provider == "gha" and ($tick mod 3) == 0 { queue-status $settings.repo $session_id } else { null }
+        let status = if $provider == "gha" and ($tick mod 3) == 0 { queue-status $settings.repo $session_id $run_id } else { null }
         $tick += 1
         if $status != null {
             let line = queue-line $settings.repo $status
@@ -908,19 +1008,22 @@ def start-session [
                 break
             }
             print --stderr $"\nError: Timed out waiting for runners after ($timeouts.startup)s."
-            do $fail
+            do $fail $run_id
         }
 
         if $provider == "gha" {
-            let failed = try {
-                gh run list --repo $settings.repo --limit 5 --json databaseId,status,conclusion,displayTitle
-                | from json
-                | where status == "completed" and conclusion in [failure cancelled startup_failure timed_out] and ($it.displayTitle? | default "" | str contains $"[($session_id)]")
-                | first
+            # Only this launch's run is inspected: the dispatched run ID, or the
+            # one run the session token selects. The "View logs" line below
+            # therefore always names the run this launch created.
+            let current = session-run $settings.repo $session_id $run_id
+            let failed = if $current != null and ($current.status? | default "") == "completed" and ($current.conclusion? | default "") in [failure cancelled startup_failure timed_out] {
+                $current
+            } else {
+                null
             }
             if $failed != null {
                 print --stderr $"\nError: GitHub Actions workflow run failed with conclusion '($failed.conclusion)'.\nView logs: https://github.com/($settings.repo)/actions/runs/($failed.databaseId)"
-                do $fail
+                do $fail $failed.databaseId
             }
         }
 
@@ -934,11 +1037,11 @@ def start-session [
         if ($ready_hosts | length) < $target {
             try { sleep 5sec } catch {
                 print --stderr "\nCancelled. Releasing the runners..."
-                let run = session-run $settings.repo $session_id
+                let run = session-run $settings.repo $session_id $run_id
                 if $run != null {
                     gh run cancel $run.databaseId --repo $settings.repo | complete | ignore
                 }
-                do $fail
+                do $fail (if $run != null { $run.databaseId } else { $run_id })
             }
         }
     }
@@ -956,6 +1059,7 @@ def start-session [
 
     {
         id: $session_id
+        run_id: $run_id
         nodes: ($ready | select host system)
         specs: $specs
         pending: $pending
@@ -997,7 +1101,7 @@ def write-machines [machines_file: path] {
 def register-session [machines_file: path, session: record] {
     let dir = sessions-dir $machines_file
     mkdir $dir
-    write-shared ($dir | path join $"($session.id).json") ($session | select id nodes specs repo created | to json)
+    write-shared ($dir | path join $"($session.id).json") ($session | select id nodes specs repo created run_id? | to json)
     write-machines $machines_file
 }
 
@@ -1159,7 +1263,7 @@ def main [
     let do_cleanup = {|keep: bool|
         if not $keep {
             signal-done $nodes
-            reap-run $settings $session.id
+            reap-run $settings $session.id $session.run_id
         } else {
             print "\nKeep-alive enabled. Builders will stay running until their timeout."
         }
@@ -1341,7 +1445,7 @@ def "main exec" [
     } else {
         signal-done $session.all_nodes
     }
-    reap-run $settings $session.id
+    reap-run $settings $session.id $session.run_id
     exit $code
 }
 
@@ -1420,7 +1524,7 @@ def "main down" [
     for s in $sessions {
         print $"Stopping session ($s.id) \(($s.nodes | length) builders\)"
         signal-done $s.nodes
-        reap-run ($settings | merge {repo: ($s.repo? | default $settings.repo)}) $s.id
+        reap-run ($settings | merge {repo: ($s.repo? | default $settings.repo)}) $s.id ($s.run_id? | default null)
         unregister-session $settings.machines_file $s.id
     }
 }

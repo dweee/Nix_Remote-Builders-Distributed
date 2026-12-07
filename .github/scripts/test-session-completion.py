@@ -15,19 +15,27 @@ import json,os,re,sys
 from pathlib import Path
 root=Path(os.environ['FIXTURE']);args=sys.argv[1:]
 with (root/'commands').open('a') as output:output.write(json.dumps(args)+'\\n')
+title=os.environ.get('RECORD_TITLE','nix-remote [babc123]')
 if args[:2]==['run','list']:
- p=root/'polls';n=int(p.read_text())+1 if p.exists() else 1;p.write_text(str(n))
- if '.status != ' in args[-1] or n>=int(os.environ.get('COMPLETE_AFTER','1')):print('123')
+ # Only the unresolved-ID path may list runs.
+ print(os.environ.get('LIST_IDS',''))
 elif args[:2]==['run','cancel']:
+ assert args[2]=='123'
  record=json.loads((root/'logs/babc123.cancel').read_text())
  assert record['run']==123 and record['reason']=='completion-window'
  (root/'cancelled').touch()
 elif args[:2]==['run','view']:
- if '--json' in args:print(json.dumps({'databaseId':123,'headSha':'a'*40,'status':'completed',
-  'conclusion':os.environ['CONCLUSION'],'displayTitle':'nix-remote [babc123]','attempt':2,
+ assert args[2]=='123',args
+ if '--jq' in args:
+  p=root/'polls';n=int(p.read_text())+1 if p.exists() else 1;p.write_text(str(n))
+  if title=='nix-remote [babc123]' or os.environ.get('JQ_ACCEPTS_ANY_TITLE'):
+   print('completed' if n>=int(os.environ.get('COMPLETE_AFTER','1')) else 'in_progress')
+ elif '--json' in args:print(json.dumps({'databaseId':int(os.environ.get('RECORD_ID','123')),'headSha':'a'*40,'status':'completed',
+  'conclusion':os.environ['CONCLUSION'],'displayTitle':title,'attempt':2,
   'createdAt':'2026-01-01T00:00:00Z','startedAt':'2026-01-01T00:01:00Z','updatedAt':'2026-01-01T00:02:00Z'}))
  else:print('builder publication log')
 elif args[:2]==['api','-X']:
+ assert args[2]=='DELETE' and args[3]=='repos/fixture/builders/actions/runs/123',args
  metadata=json.loads((root/'logs/babc123.json').read_text())
  assert metadata['databaseId']==123 and 'jobs' in metadata
  assert 'annotations' in metadata['diagnostics']
@@ -49,15 +57,21 @@ else:sys.exit('unexpected fake gh call: '+str(args))
 
 
 class SessionCompletion(unittest.TestCase):
-    def reap(self, root, budget=3600, conclusion='cancelled', **variables):
+    def start(self, root, budget=3600, conclusion='cancelled', run='123', **variables):
         bin=root/'bin';bin.mkdir()
         (bin/'sleep').write_text('#!/bin/sh\nexit 0\n')
         (bin/'gh').write_text(FAKE_GH)
         for command in bin.iterdir():command.chmod(0o755)
         env={**os.environ,'PATH':str(bin)+os.pathsep+os.environ['PATH'],
              'FIXTURE':str(root),'CONCLUSION':conclusion,**variables}
-        result=subprocess.run(['bash','-c',REAPER,'_','fixture/builders','babc123',str(root/'logs'),
-            'true',str(budget),'true'],env=env,capture_output=True,text=True,timeout=20)
+        return subprocess.run(['bash','-c',REAPER,'_','fixture/builders','babc123',str(root/'logs'),
+            'true',str(budget),'true',run],env=env,capture_output=True,text=True,timeout=20)
+
+    def commands(self, root):
+        return [json.loads(line) for line in (root/'commands').read_text().splitlines()]
+
+    def reap(self, root, budget=3600, conclusion='cancelled', **variables):
+        result=self.start(root,budget,conclusion,**variables)
         metadata=json.loads((root/'logs/babc123.json').read_text())
         self.assertTrue((root/'deleted').exists(),result.stderr)
         self.assertEqual((root/'logs').stat().st_mode & 0o777,0o700)
@@ -65,6 +79,60 @@ class SessionCompletion(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (root/'logs').iterdir()),['babc123.json','babc123.log'])
         self.assertNotIn('excluded-',json.dumps(metadata))
         return result,metadata
+
+    def assert_untouched(self, root, result):
+        self.assertNotEqual(result.returncode,0)
+        self.assertFalse((root/'deleted').exists(),result.stderr)
+        self.assertFalse((root/'cancelled').exists(),result.stderr)
+        self.assertFalse((root/'logs/babc123.json').exists())
+
+    def test_known_run_id_never_lists_runs_by_title(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            # A second run sharing the title must be invisible to the reaper.
+            result,_=self.reap(root,LIST_IDS='123 124',COMPLETE_AFTER='100')
+            self.assertNotEqual(result.returncode,0)
+            calls=self.commands(root)
+            self.assertFalse([call for call in calls if call[:2]==['run','list']])
+            mutating=[call for call in calls if call[:2]==['run','cancel'] or call[:2]==['api','-X']]
+            self.assertTrue(all('123' in ' '.join(call) for call in mutating),mutating)
+
+    def test_unknown_run_id_resolves_only_a_unique_title(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            result,metadata=self.reap(root,run='',LIST_IDS='123')
+            self.assertNotEqual(result.returncode,0)
+            self.assertEqual(metadata['databaseId'],123)
+            self.assertIn(['run','list'],[call[:2] for call in self.commands(root)])
+
+    def test_ambiguous_or_missing_session_title_touches_nothing(self):
+        for listed in ['123 124','']:
+            with self.subTest(listed=listed),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary)
+                result=self.start(root,budget=600,run='',LIST_IDS=listed)
+                self.assert_untouched(root,result)
+
+    def test_invalid_run_id_is_refused_before_any_call(self):
+        for run in ['0','012','12;touch deleted','abc','-1']:
+            with self.subTest(run=run),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary)
+                result=self.start(root,run=run)
+                self.assertNotEqual(result.returncode,0)
+                self.assertFalse((root/'commands').exists())
+
+    def test_a_record_that_is_not_the_exact_run_is_never_deleted(self):
+        for variables in [{'RECORD_TITLE':'nix-remote [bother1]','JQ_ACCEPTS_ANY_TITLE':'1'},
+                          {'RECORD_ID':'124'}]:
+            with self.subTest(**variables),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary)
+                result=self.start(root,**variables)
+                self.assert_untouched(root,result)
+
+    def test_run_with_a_foreign_title_is_neither_cancelled_nor_waited_for(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            result=self.start(root,budget=600,RECORD_TITLE='nix-remote [bother1]',COMPLETE_AFTER='100')
+            self.assert_untouched(root,result)
 
     def test_cold_publication_window_and_required_provider_conclusion(self):
         for budget, conclusion, cancelled, success in [(600,'success',True,True),
