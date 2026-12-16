@@ -213,6 +213,49 @@ class SessionPublication(unittest.TestCase):
             self.assertLess(body.index('check-cmd { gh auth status }'), body.index('start-session'), command)
             self.assertLess(body.index('check-cmd { tailscale status }'), body.index('start-session'), command)
 
+    def test_darwin_os_selection_defaults_overrides_and_rejects_invalid_labels(self):
+        cases = [
+            ('', None, 'macos-latest'),
+            ('"macos-15"', None, 'macos-15'),
+            ('"macos-15"', '"macos-26"', 'macos-26'),
+            ('"macos-26"', None, 'macos-26'),
+            ('1', None, None),
+            ('true', None, None),
+            ('"ubuntu-latest"', None, None),
+            ('"macos-26-intel"', None, None),
+            ('"macos-26; id"', None, None),
+            ('', '"macos-15-intel"', None),
+        ]
+        for configured, flag, expected in cases:
+            with self.subTest(configured=configured, flag=flag), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = fixture(root, 'repo = "fixture/builders"\nwait_for_log = true\n'
+                              + (f'darwin_os = {configured}\n' if configured else ''),
+                              DISPATCH_FAILS='1')
+                flag_arg = flag if flag is not None else 'null'
+                script = (f'let s = resolve-settings null null null null {flag_arg}; '
+                          'start-session "gha" $s {x86: 0, arm: 0, darwin: 1} "private-target" '
+                          '{startup: 1200, idle: 900, linger: 0} 0')
+                result = nu(env, script)
+                self.assertNotEqual(result.returncode, 0)
+                if expected is None:
+                    self.assertFalse((root/'dispatch-body').exists())
+                    self.assertIn('darwin_os', result.stderr)
+                else:
+                    request = json.loads((root/'dispatch-body').read_text())
+                    matrix = json.loads(request['inputs']['matrix'])
+                    self.assertEqual(matrix['include'], [{'id': 'darwin-0', 'os': expected}])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = fixture(root, 'repo = "fixture/builders"\nwait_for_log = true\n', DISPATCH_FAILS='1')
+            result = subprocess.run(
+                [NU, '--no-config-file', str(ROOT/'src/nix-remote.nu'), 'exec', '--darwin', '1',
+                 '--darwin-os', 'macos-26', '--', '/usr/bin/true'],
+                env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            matrix = json.loads(json.loads((root/'dispatch-body').read_text())['inputs']['matrix'])
+            self.assertEqual(matrix['include'], [{'id': 'darwin-0', 'os': 'macos-26'}])
+
 
 if __name__ == '__main__':
     unittest.main()

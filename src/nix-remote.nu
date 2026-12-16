@@ -75,14 +75,27 @@ def resolve-settings [
     environment
     tailscale_tags
     machines_file
+    darwin_os?
 ]: nothing -> record {
     let config = load-config
     let config_file = config-file
     let push_paths = $config | get --optional push_paths
     let completion_timeout = $config | get --optional completion_timeout | default 600
     let darwin_userspace = $config | get --optional experimental_darwin_userspace | default false
+    let configured_darwin_os = $config | get --optional darwin_os
     if ($darwin_userspace | describe) != "bool" {
         error make {msg: "experimental_darwin_userspace must be a boolean"}
+    }
+    if $configured_darwin_os != null and ($configured_darwin_os | describe) != "string" {
+        error make {msg: "darwin_os must be a string"}
+    }
+    let resolved_darwin_os = (first-set [
+        $darwin_os
+        $configured_darwin_os
+        "macos-latest"
+    ])
+    if ($resolved_darwin_os !~ '^macos-(latest|[0-9]+)$') {
+        error make {msg: "darwin_os must be 'macos-latest' or a pinned arm64 label like 'macos-15' or 'macos-26'"}
     }
     if ($completion_timeout | describe) != "int" or $completion_timeout < 60 or $completion_timeout > 7200 {
         error make {msg: "completion_timeout must be an integer from 60 to 7200 seconds"}
@@ -148,6 +161,7 @@ def resolve-settings [
         # Omit this input by default for older provider workflows.
         push_paths: $push_paths
         workflow_ref: ($config | get --optional workflow_ref)
+        darwin_os: $resolved_darwin_os
         experimental_darwin_userspace: $darwin_userspace
         completion_timeout: $completion_timeout
         require_success: (($config | get --optional require_success) == true)
@@ -471,7 +485,7 @@ def infer-installables [cmd: list<string>]: nothing -> list<string> {
     }
 }
 
-def make-nodes [session_id: string, counts: record]: nothing -> list<record> {
+def make-nodes [session_id: string, counts: record, darwin_os: string = "macos-latest"]: nothing -> list<record> {
     [
         ...(
             0..<$counts.x86
@@ -483,7 +497,7 @@ def make-nodes [session_id: string, counts: record]: nothing -> list<record> {
         )
         ...(
             0..<$counts.darwin
-            | each {|i| { id: $"darwin-($i)", os: "macos-latest", system: "aarch64-darwin", cores: 3, host: $"nix-builder-($session_id)-darwin-($i)" } }
+            | each {|i| { id: $"darwin-($i)", os: $darwin_os, system: "aarch64-darwin", cores: 3, host: $"nix-builder-($session_id)-darwin-($i)" } }
         )
     ]
 }
@@ -859,7 +873,7 @@ def start-session [
     # see https://codeberg.org/wvhulle/nu-lint/issues/114
     # nu-lint-ignore: nu_parse_error
     let session_id = $"b(random chars --length 6 | str lowercase)"
-    let nodes = make-nodes $session_id $counts
+    let nodes = make-nodes $session_id $counts ($settings.darwin_os? | default "macos-latest")
     let matrix_json = ({
         include: ($nodes | select id os)
     } | to json --raw)
@@ -1107,6 +1121,7 @@ def main [
   --x86: int # Force an exact x86_64-linux runner count
   --arm: int # Force an exact aarch64-linux runner count
   --darwin: int # Force an exact aarch64-darwin runner count
+  --darwin-os: string # GitHub-hosted arm64 macOS runner label (e.g. macos-15, macos-26)
   --local-jobs: int = 0 # Local Nix jobs limit (0 offloads all builds to remote)
   --timeout-startup: int = 300 # Seconds to wait for initial runner connection
   --timeout-idle: int = 300 # Seconds of inactivity before runner disconnects
@@ -1145,7 +1160,7 @@ def main [
     }
     check-cmd { tailscale status } "Error: Tailscale is not running, not authenticated, or not installed.\nPlease run 'tailscale up' or 'tailscale login'."
 
-    let settings = resolve-settings $repo $environment $tailscale_tags null
+    let settings = resolve-settings $repo $environment $tailscale_tags null $darwin_os
 
     let explicit = explicit-counts $runners $x86 $arm $darwin
     let counts = if $explicit != null {
@@ -1292,6 +1307,7 @@ def "main exec" [
   --x86: int # Force an exact x86_64-linux runner count
   --arm: int # Force an exact aarch64-linux runner count
   --darwin: int # Force an exact aarch64-darwin runner count
+  --darwin-os: string # GitHub-hosted arm64 macOS runner label (e.g. macos-15, macos-26)
   --local-jobs: int = 0 # Local Nix jobs limit (0 offloads all builds to remote)
   --timeout-startup: int = 300 # Seconds to wait for initial runner connection
   --timeout-idle: int = 300 # Seconds of inactivity before runner disconnects
@@ -1350,7 +1366,7 @@ def "main exec" [
     }
     check-cmd { tailscale status } "Error: Tailscale is not running, not authenticated, or not installed.\nPlease run 'tailscale up' or 'tailscale login'."
 
-    let settings = resolve-settings $repo $environment $tailscale_tags $machines_file
+    let settings = resolve-settings $repo $environment $tailscale_tags $machines_file $darwin_os
     # Start the command once the first builder is up; the rest join the
     # builders file below as they come online.
     let session = (start-session $provider $settings $counts ($cmd | str join ' ') {
@@ -1421,6 +1437,7 @@ def "main up" [
   --x86: int # Force an exact x86_64-linux runner count
   --arm: int # Force an exact aarch64-linux runner count
   --darwin: int # Force an exact aarch64-darwin runner count
+  --darwin-os: string # GitHub-hosted arm64 macOS runner label (e.g. macos-15, macos-26)
   --timeout-startup: int = 300 # Seconds to wait for initial runner connection
   --timeout-idle: int = 900 # Seconds without builds before runners shut down
   --repo: string # Target repository hosting the runner workflow (owner/repo)
@@ -1450,7 +1467,7 @@ def "main up" [
     }
     check-cmd { tailscale status } "Error: Tailscale is not running, not authenticated, or not installed.\nPlease run 'tailscale up' or 'tailscale login'."
 
-    let settings = resolve-settings $repo $environment $tailscale_tags $machines_file
+    let settings = resolve-settings $repo $environment $tailscale_tags $machines_file $darwin_os
     if not (machines-file-usable $settings.machines_file) {
         print --stderr $"Error: cannot write ($settings.machines_file). Enable the nix-remote NixOS/nix-darwin module or set --machines-file."
         exit 1
