@@ -222,10 +222,13 @@ jobs:
 
       - name: "Checkout repository"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: "Checkout pinned builder helpers"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           repository: dweee/Nix_Remote-Builders-Distributed
           # github.job_workflow_sha is an OIDC claim, not a GitHub context field.
           # Pin the helpers independently because reusable workflows run in the
@@ -533,13 +536,12 @@ jobs:
 
       - name: "Watchdog: Connection & Idle Lifecycle"
         env:
+          TIMEOUT_STARTUP: ${{ inputs.timeout_startup }}
+          TIMEOUT_IDLE: ${{ inputs.timeout_idle }}
+          TIMEOUT_LINGER: ${{ inputs.timeout_linger }}
           DARWIN_USERSPACE: ${{ runner.os == 'macOS' && inputs.experimental_darwin_userspace }}
         shell: bash
         run: |
-          TIMEOUT_STARTUP="${{ inputs.timeout_startup }}"
-          TIMEOUT_IDLE="${{ inputs.timeout_idle }}"
-          TIMEOUT_LINGER="${{ inputs.timeout_linger }}"
-
           INTERVAL=10
           IDLE_SECS=0
           CONNECTED_ONCE=false
