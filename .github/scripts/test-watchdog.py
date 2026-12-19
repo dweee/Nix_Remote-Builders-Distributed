@@ -13,12 +13,19 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT/'.github/workflows/nix-builder.yml').read_text()
 WATCHDOG = textwrap.dedent(SOURCE.split('      - name: "Watchdog: Connection & Idle Lifecycle"', 1)[1]
                           .split('        run: |\n', 1)[1].split('\n      - name:', 1)[0])
-for name, value in [('startup', 30), ('idle', 20), ('linger', 0)]:
-    WATCHDOG = WATCHDOG.replace('${{ inputs.timeout_'+name+' }}', str(value))
+TIMEOUTS = {'TIMEOUT_STARTUP': '30', 'TIMEOUT_IDLE': '20', 'TIMEOUT_LINGER': '0'}
 
 
 @unittest.skipUnless(shutil.which('pgrep'), 'pgrep required')
 class Watchdog(unittest.TestCase):
+    def test_timeout_inputs_are_passed_through_environment(self):
+        step = SOURCE.split('      - name: "Watchdog: Connection & Idle Lifecycle"', 1)[1]
+        env = step.split('        run: |', 1)[0].split('        env:', 1)[1]
+        for key in TIMEOUTS:
+            expression = '${{ inputs.' + key.lower() + ' }}'
+            self.assertIn(key + ': ' + expression, env)
+            self.assertNotIn(expression, WATCHDOG)
+
     def exercise(self, mode, stdio='nix-daemon --stdio'):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -32,7 +39,7 @@ class Watchdog(unittest.TestCase):
                 processes.append(subprocess.Popen([stdio, '-c', 'import time; time.sleep(30)'],
                                                    executable=sys.executable))
             try:
-                env = {**os.environ, 'PATH':str(commands)+os.pathsep+os.environ['PATH'],
+                env = {**os.environ, **TIMEOUTS, 'PATH':str(commands)+os.pathsep+os.environ['PATH'],
                        'FIXTURE':str(root), 'MODE':mode,
                        'REAL_PGREP':shutil.which('pgrep'),
                        'PIDS':json.dumps([p.pid for p in processes]),
