@@ -12,7 +12,9 @@ inputs:
   args:
     description: >-
       Arguments for nix-remote, e.g. "build -L .#default" or
-      "--x86 2 -- build .#a .#b". Parsed with shell word splitting.
+      "--x86 2 -- build .#a .#b". Split into words with shell-style quoting and
+      backslash-newline continuations (no variable/command expansion or comment
+      stripping).
     required: true
   repo:
     description: "GitHub repository hosting the runner workflow (owner/repo)"
@@ -159,9 +161,93 @@ runs:
         NIX_REMOTE_TAGS: ${{ inputs.builder-tags }}
       run: |
         set -euo pipefail
-        # Word-split the args input (written by the workflow author).
+        # Split the args input into words without shell eval or expansion.
         args=()
-        eval "args=($NIX_REMOTE_ARGS)"
+        token=""
+        has_token=0
+        in_single=0
+        in_double=0
+        escaped=0
+        len=${#NIX_REMOTE_ARGS}
+        for ((i = 0; i < len; i++)); do
+          ch=${NIX_REMOTE_ARGS:i:1}
+          if ((escaped)); then
+            token+=$ch
+            escaped=0
+            has_token=1
+          elif ((in_single)); then
+            if [ "$ch" = "'" ]; then
+              in_single=0
+            else
+              token+=$ch
+            fi
+          elif ((in_double)); then
+            if [ "$ch" = '"' ]; then
+              in_double=0
+            elif [ "$ch" = '\' ] && ((i + 1 < len)); then
+              next=${NIX_REMOTE_ARGS:i+1:1}
+              case "$next" in
+                $'\n')
+                  ((i += 1))
+                  ;;
+                $'\r')
+                  if ((i + 2 < len)) && [ "${NIX_REMOTE_ARGS:i+2:1}" = $'\n' ]; then
+                    ((i += 2))
+                  else
+                    token+=$ch
+                  fi
+                  ;;
+                '"' | '\' | '$' | '`')
+                  escaped=1
+                  ;;
+                *)
+                  token+=$ch
+                  ;;
+              esac
+            else
+              token+=$ch
+            fi
+          else
+            case "$ch" in
+              ' ' | $'\t' | $'\n' | $'\r')
+                if ((has_token)); then
+                  args+=("$token")
+                  token=""
+                  has_token=0
+                fi
+                ;;
+              "'")
+                in_single=1
+                has_token=1
+                ;;
+              '"')
+                in_double=1
+                has_token=1
+                ;;
+              '\')
+                if ((i + 1 < len)) && [ "${NIX_REMOTE_ARGS:i+1:1}" = $'\n' ]; then
+                  ((i += 1))
+                elif ((i + 2 < len)) && [ "${NIX_REMOTE_ARGS:i+1:1}" = $'\r' ] && [ "${NIX_REMOTE_ARGS:i+2:1}" = $'\n' ]; then
+                  ((i += 2))
+                else
+                  escaped=1
+                  has_token=1
+                fi
+                ;;
+              *)
+                token+=$ch
+                has_token=1
+                ;;
+            esac
+          fi
+        done
+        if ((in_single || in_double || escaped)); then
+          echo "::error::Unterminated quote or trailing escape in args input." >&2
+          exit 1
+        fi
+        if ((has_token)); then
+          args+=("$token")
+        fi
         flags=(--repo "$NIX_REMOTE_REPO" --tailscale-tags "$NIX_REMOTE_TAGS")
         if [ -n "$NIX_REMOTE_ENVIRONMENT" ]; then
           flags+=(--environment "$NIX_REMOTE_ENVIRONMENT")
